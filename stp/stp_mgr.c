@@ -790,14 +790,19 @@ bool stpmgr_add_control_port(STP_INDEX stp_index, PORT_ID port_number, uint8_t m
 		return false;
 	}
 
+	// Update the tagging before the control_mask check below, because a port
+	// already under control can still change mode. untag_mask decides whether
+	// each BPDU is tagged, so a stale bit puts the wrong header on the wire.
+	if (mode == 0) // UnTagged mode
+		set_mask_bit(stp_class->untag_mask, port_number);
+	else
+		clear_mask_bit(stp_class->untag_mask, port_number);
+
 	// filter out ports that are already part of the control mask
 	if (is_member(stp_class->control_mask, port_number))
 		return true;
 
 	set_mask_bit(stp_class->control_mask, port_number);
-
-    if (mode == 0) // UnTagged mode
-    	set_mask_bit(stp_class->untag_mask, port_number);
 
 	stpmgr_initialize_control_port(stp_class, port_number);
 
@@ -1153,16 +1158,20 @@ static bool stpmgr_config_fastspan(PORT_ID port_id, bool enable)
 
 	if (enable)
 	{
-		if(is_member(g_fastspan_config_mask, port_id))
+		if(is_member(g_fastspan_config_mask, port_id)){
+            stpsync_update_port_fast(stp_intf_get_port_name(port_id), true);
 		    return ret;
+        }
         set_mask_bit(g_fastspan_config_mask, port_id);
         set_mask_bit(g_fastspan_mask, port_id);
         stpsync_update_port_fast(stp_intf_get_port_name(port_id), true);
 	}
 	else
 	{
-		if(!is_member(g_fastspan_config_mask, port_id))
+		if(!is_member(g_fastspan_config_mask, port_id)){
+            stpsync_update_port_fast(stp_intf_get_port_name(port_id), false);
 		    return ret;
+        }
         clear_mask_bit(g_fastspan_config_mask, port_id);
         clear_mask_bit(g_fastspan_mask, port_id);
         stpsync_update_port_fast(stp_intf_get_port_name(port_id), false);
@@ -1352,6 +1361,14 @@ void stpmgr_rx_stp_bpdu(uint16_t vlan_id, uint32_t port_id, char *pkt)
     STP_CONFIG_BPDU			*bpdu = NULL;
     bool 				    flag = true;
 
+    if ( vlan_id == 0 )
+    {
+        // On some systems we get a '0' vlan instead of '1' for an
+        // untagged packet. Since the implementation expects vlan
+        // '1' change vlan '0' to '1' here.
+        vlan_id = 1;
+    }
+
     // check for stp protect configuration.
     if (stpmgr_protect_process(port_id, vlan_id))
     {
@@ -1372,26 +1389,24 @@ void stpmgr_rx_stp_bpdu(uint16_t vlan_id, uint32_t port_id, char *pkt)
         return;
     }
 
-    // untagged ieee 802.1d bpdus processing
+    // 3 - if STP untagged BPDU is received and STP or RSTP is enabled on
+    // native vlan, STP BPDU gets processed by STP or RSTP respectively,
+    // else will be processed by MSTP
+    //
+    // We are here only when protocol mode is set to L2_PVSTP and the
+    // BPDU "protocol_version_id" is either STP_VERSION_ID/RSTP_VERSION_ID
+    //
+    // If vlan_id is NULL and port is untagged on untagged vlan 1 then
+    // set vlan_id as 1
     if (stputil_is_port_untag(vlan_id, port_id))
     {
         vlan_id = 1;
+    }
 
-        // 3 - if STP untagged BPDU is received and STP or RSTP is enabled on native vlan, 
-        // STP BPDU gets processed by STP or RSTP respectively,else will be processed by MSTP
-        if (stputil_is_protocol_enabled(L2_PVSTP) && (bpdu->protocol_version_id == STP_VERSION_ID))
-        {
-            flag = stputil_get_index_from_vlan(vlan_id, &stp_index);
-        }
-    }
-    else // Tagged BPDU Processing
-    {	
-        if (stputil_is_protocol_enabled(L2_PVSTP))
-            flag = stputil_get_index_from_vlan(vlan_id, &stp_index);
-    }
+    flag = stputil_get_index_from_vlan(vlan_id, &stp_index);
 
     // rstp/stp processing
-    if (!flag)
+    if ((!flag) || (stp_index == STP_INDEX_INVALID))
     {
         if (bpdu->protocol_version_id == STP_VERSION_ID) 
         {
@@ -1442,6 +1457,25 @@ void stpmgr_rx_pvst_bpdu(uint16_t vlan_id, uint32_t port_id, void *pkt)
     STP_INDEX 				stp_index = STP_INDEX_INVALID;
     PVST_CONFIG_BPDU		*bpdu = NULL;
 
+    bpdu = (PVST_CONFIG_BPDU *) (((UINT8*) pkt));
+
+    // For untagged packets fetch the right VLAN for BPDU processing
+    if (vlan_id == 0) {
+        if ( bpdu->type != TCN_BPDU_TYPE ) {
+            vlan_id = ntohs(bpdu->vlan_id);
+        } else {
+            vlan_id = stputil_get_untag_vlan(port_id);
+        }
+
+        if ( !IS_VALID_VLAN( vlan_id ) ) {
+            if (STP_DEBUG_BPDU_RX(vlan_id, port_id)) {
+                STP_PKTLOG("Rx: Resolved to INVALID VLAN-%u on Port-%u", vlan_id, port_id);
+            }
+            stp_global.pvst_drop_count++;
+            return;
+        }
+    }
+
     // check for stp protect configuration.
     if (stpmgr_protect_process(port_id, vlan_id))
     {
@@ -1455,7 +1489,6 @@ void stpmgr_rx_pvst_bpdu(uint16_t vlan_id, uint32_t port_id, void *pkt)
     }
 
     // validate pvst bpdu
-    bpdu = (PVST_CONFIG_BPDU *) (((UINT8*) pkt));
     if (!stputil_validate_pvst_bpdu(bpdu))
     {
         if (STP_DEBUG_BPDU_RX(vlan_id, port_id))
@@ -1505,21 +1538,28 @@ void stpmgr_rx_pvst_bpdu(uint16_t vlan_id, uint32_t port_id, void *pkt)
 
 void stpmgr_process_rx_bpdu(uint16_t vlan_id, uint32_t port_id, unsigned char *pkt)
 {
-    // sanity checks
-    if (!IS_VALID_VLAN(vlan_id))
-    {
-        if (STP_DEBUG_BPDU_RX(vlan_id, port_id))
-            STP_PKTLOG("Rx: INVALID VLAN-%u on Port-%u", vlan_id, port_id);
-        return;
-    }
-
-    //check DA mac
-    //PVST := 01 00 0c cc cc cd
-    //STP  := 01 80 c2 00 00 00
-    if (pkt[1] == 128) //pkt[1] == 0x80
+    // Check DA mac to determine if this is PVST or STP BPDU
+    // PVST := 01 00 0c cc cc cd
+    // STP  := 01 80 c2 00 00 00
+    if ( pkt[1] == 0x80 ) {
+        // This is a STP BPDU
         stpmgr_rx_stp_bpdu(vlan_id, port_id, pkt);
+    }
     else
+    {
+        // Allow NULL vlan to PVST since we could find the actual
+        // vlan from the PVST BPDU itself.
+        if ( ( vlan_id != 0 ) && ( !IS_VALID_VLAN(vlan_id) ) )
+        {
+            if ( STP_DEBUG_BPDU_RX(vlan_id, port_id) ) {
+                STP_PKTLOG("Rx: PVST BPDU with INVALID VLAN-%u on Port-%u",
+                           vlan_id, port_id);
+            }
+            return;
+        }
+
         stpmgr_rx_pvst_bpdu(vlan_id, port_id, pkt);
+    }
 }
 
 void stpmgr_100ms_timer(evutil_socket_t fd, short what, void *arg)
@@ -1574,6 +1614,11 @@ static void stpmgr_process_bridge_config_msg(void *msg)
 
         clear_mask(g_stp_enable_mask);
         stp_intf_reset_port_params();
+
+        // The CLI no longer wipes CONFIG_DB port rows on a global disable,
+        // so no per-port DELs arrive; drop all protocol state from APPL_DB
+        // here, as startup does.
+        stpsync_clear_appdb_stp_tables();
     }
 }
 
@@ -1859,6 +1904,11 @@ static void stpmgr_process_vlan_mem_config_msg(void *msg)
         else
         {
         	stpsync_del_port_state(pmsg->intf_name, pmsg->inst_id);
+            /* The port is not in this instance's control mask, so the usual
+            * STP_VLAN_PORT_TABLE cleanup path is skipped and the row can be
+            * left orphaned in APP_DB. Mirror the delete in the if-branch.
+            */
+            stpsync_del_port_class(pmsg->intf_name, pmsg->vlan_id);
         }
     }
 }
@@ -1866,7 +1916,8 @@ static void stpmgr_process_vlan_mem_config_msg(void *msg)
 static void stpmgr_process_ipc_msg(STP_IPC_MSG *msg, int len, struct sockaddr_un client_addr)
 {
     int ret;
-    STP_LOG_INFO("rcvd %s msg type", msgtype_str[msg->msg_type]);
+
+    STP_LOG_INFO("rcvd %s msg type proto_mode %d", msgtype_str[msg->msg_type], msg->proto_mode);
 
     /* Temp code until warm boot is handled */
     if(msg->msg_type != STP_INIT_READY && msg->msg_type != STP_STPCTL_MSG)
@@ -1906,6 +1957,9 @@ static void stpmgr_process_ipc_msg(STP_IPC_MSG *msg, int len, struct sockaddr_un
             else if(msg->proto_mode == L2_MSTP)
             {
                 mstpmgr_process_bridge_config_msg(msg->data);
+            } else
+            {
+                STP_LOG_ERR("Invalid proto_mode %d", msg->proto_mode);
             }
             break;
         }
@@ -1914,6 +1968,9 @@ static void stpmgr_process_ipc_msg(STP_IPC_MSG *msg, int len, struct sockaddr_un
             if(msg->proto_mode == L2_PVSTP)
             {
                 stpmgr_process_vlan_config_msg(msg->data);
+            } else
+            {
+                STP_LOG_ERR("Invalid proto_mode %d", msg->proto_mode);
             }
             break;
         }
@@ -1922,6 +1979,9 @@ static void stpmgr_process_ipc_msg(STP_IPC_MSG *msg, int len, struct sockaddr_un
             if(msg->proto_mode == L2_PVSTP)
             {
                 stpmgr_process_vlan_intf_config_msg(msg->data);
+            } else
+            {
+                STP_LOG_ERR("Invalid proto_mode %d", msg->proto_mode);
             }
             break;
         }
@@ -1934,6 +1994,9 @@ static void stpmgr_process_ipc_msg(STP_IPC_MSG *msg, int len, struct sockaddr_un
             else if(msg->proto_mode == L2_MSTP)
             {
                 mstpmgr_process_intf_config_msg(msg->data);
+            } else
+            {
+                STP_LOG_ERR("Invalid proto_mode %d", msg->proto_mode);
             }
             break;
         }
@@ -1942,6 +2005,9 @@ static void stpmgr_process_ipc_msg(STP_IPC_MSG *msg, int len, struct sockaddr_un
             if(msg->proto_mode == L2_PVSTP)
             {
                 stpmgr_process_vlan_mem_config_msg(msg->data);
+            } else
+            {
+                STP_LOG_ERR("Invalid proto_mode %d", msg->proto_mode);
             }
             break;
         }
@@ -1955,6 +2021,9 @@ static void stpmgr_process_ipc_msg(STP_IPC_MSG *msg, int len, struct sockaddr_un
             else if (STP_IS_PROTOCOL_ENABLED(L2_MSTP))
             {
                 mstpdbg_process_ctl_msg(msg->data);
+            } else
+            {
+                STP_LOG_ERR("Invalid proto_mode %d", msg->proto_mode);
             }
             stpmgr_send_reply(client_addr, (void *)msg, len);
             break;

@@ -2181,6 +2181,11 @@ void mstpmgr_process_bridge_config_msg(void *msg)
         stp_intf_reset_port_params();
         mstpdata_reset_vlan_port_db();
         mstpdata_reset_port_vlan_db();
+
+        // The CLI no longer wipes CONFIG_DB port rows on a global disable,
+        // so no per-port DELs arrive; drop all protocol state from APPL_DB
+        // here, as startup does.
+        stpsync_clear_appdb_stp_tables();
     }
 }
 
@@ -2211,7 +2216,7 @@ void mstpmgr_process_intf_config_msg(void *msg)
             "do_dis:%d, cost:%d, pri:%d, edge:%d, count:%d",
             pmsg->intf_name, pmsg->opcode, pmsg->enabled, pmsg->root_guard, pmsg->bpdu_guard,
             pmsg->bpdu_guard_do_disable, pmsg->path_cost, pmsg->priority,
-            pmsg->edge, pmsg->count);
+            pmsg->edge_port, pmsg->count);
 
 
     port_id = stp_intf_get_port_id_by_name(pmsg->intf_name);
@@ -2286,7 +2291,7 @@ void mstpmgr_process_intf_config_msg(void *msg)
         {
             mstpmgr_add_control_port(port_id);
 
-            mstpmgr_config_port_admin_edge(port_id, pmsg->edge);
+            mstpmgr_config_port_admin_edge(port_id, pmsg->edge_port);
 
             mstpmgr_config_root_protect(port_id, pmsg->root_guard);
 
@@ -2520,8 +2525,8 @@ void mstpmgr_process_mstp_global_config_msg(void *msg)
         else
             mstpmgr_config_max_age(MSTP_DFLT_MAX_AGE);  
 
-        if(pmsg->max_hop)
-            mstpmgr_config_max_hops(pmsg->max_hop);
+        if(pmsg->max_hops)
+            mstpmgr_config_max_hops(pmsg->max_hops);
         else
             mstpmgr_config_max_hops(MSTP_DFLT_MAX_HOPS);
     }
@@ -2545,7 +2550,7 @@ void mstpmgr_process_mstp_global_config_msg(void *msg)
         if(!pmsg->max_age)
             mstpmgr_config_max_age(MSTP_DFLT_MAX_AGE);
 
-        if(!pmsg->max_hop)
+        if(!pmsg->max_hops)
             mstpmgr_config_max_hops(MSTP_DFLT_MAX_HOPS);
 
     }
@@ -2566,7 +2571,7 @@ void mstpmgr_process_inst_vlan_config_msg(void *msg)
     PORT_MASK *mem_port_mask;
     PORT_MASK  *cist_port_mask = portmask_local_init(&cist_mask);
     PORT_MASK  *msti_port_mask = portmask_local_init(&msti_mask);
-    MST_INST_CONFIG_MSG *mst_list;
+    STP_MST_INST_CONFIG_MSG *mst_list;
     MSTP_MSTID  mst_id;
     VLAN_ID   vlan_id = VLAN_ID_INVALID;
     UINT8 vlanmask_string[500] = {0,};
@@ -2598,7 +2603,7 @@ void mstpmgr_process_inst_vlan_config_msg(void *msg)
         {
             mstpmgr_config_cist_priority(mst_list->priority);
 
-            mst_list = (MST_INST_CONFIG_MSG *)((char *)mst_list  + (sizeof(MST_INST_CONFIG_MSG)));
+            mst_list = (STP_MST_INST_CONFIG_MSG *)((char *)mst_list  + (sizeof(STP_MST_INST_CONFIG_MSG)));
             continue;
         }
         else
@@ -2607,7 +2612,7 @@ void mstpmgr_process_inst_vlan_config_msg(void *msg)
              * Ignore it, will update priority once the instance to vlan mapping comes */
             if(mst_list->opcode == STP_SET_COMMAND && mst_list->vlan_count == 0)
             {
-                mst_list = (MST_INST_CONFIG_MSG *)((char *)mst_list  + (sizeof(MST_INST_CONFIG_MSG)));
+                mst_list = (STP_MST_INST_CONFIG_MSG *)((char *)mst_list  + (sizeof(STP_MST_INST_CONFIG_MSG)));
                 continue;
             }
         }
@@ -2813,7 +2818,7 @@ void mstpmgr_process_inst_vlan_config_msg(void *msg)
             }
         }
 
-        mst_list = (MST_INST_CONFIG_MSG *)((char *)mst_list  + (sizeof(MST_INST_CONFIG_MSG)) + (mst_list->vlan_count * sizeof(VLAN_LIST)));
+        mst_list = (STP_MST_INST_CONFIG_MSG *)((char *)mst_list  + (sizeof(STP_MST_INST_CONFIG_MSG)) + (mst_list->vlan_count * sizeof(VLAN_LIST)));
     }
    
     if(restart)
@@ -2841,6 +2846,12 @@ void mstpmgr_update_vlan_port_mask(void *msg)
 
         if(port_list[port_count].tagging_mode == 0)
             mstpdata_update_untag_vlan_for_port(port_id, pmsg->vlan_id);
+        else if(pmsg->add && mstpdata_get_untag_vlan_for_port(port_id) == pmsg->vlan_id)
+        {
+            /* The member was untagged and is now tagged: it no longer
+             * carries the PVID, so a later re-add must not hand it back. */
+            mstpdata_update_untag_vlan_for_port(port_id, VLAN_ID_INVALID);
+        }
     }
 
     if(!is_mask_clear(port_mask))
